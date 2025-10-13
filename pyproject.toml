@@ -1,7 +1,7 @@
 [tool.poetry]
-name = "chat-room"
+name = "csdlpt"
 version = "0.1.0"
-description = "chat room"
+description = "csdlpt"
 authors = ["Tên Bạn <you@example.com>"]
 
 [tool.poetry.dependencies]

@@ -3,7 +3,7 @@ version: '3'
 services:
   app:
     build: .
-    container_name: xulyanh-web
+    container_name: csdlpt-web
     working_dir: /app
     volumes:
       - ./:/app
@@ -21,7 +21,7 @@ services:
 
   db:
     image: postgres:latest
-    container_name: xulyanh-db
+    container_name: csdlpt-db
     environment:
       - POSTGRES_DB=mydatabase
       - POSTGRES_USER=myuser
@@ -33,7 +33,7 @@ services:
 
   redis:
     image: redis:latest
-    container_name: xulyanh-redis
+    container_name: csdlpt-redis
     command: redis-server /usr/local/etc/redis/redis.conf
     volumes:
       - ./redis.conf:/usr/local/etc/redis/redis.conf

@@ -43,7 +43,6 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
 
     'accounts',
-    'image_processing',
     'corsheaders',
     'storages',
     'django_filters',
