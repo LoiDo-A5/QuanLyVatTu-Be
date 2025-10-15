@@ -1,0 +1,153 @@
+from rest_framework import viewsets, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from django.contrib.auth.models import Group
+
+from .models import (
+    ChiNhanh,
+    NhanVien,
+    Kho,
+    VatTu,
+    DatHang,
+    CTDDH,
+    PhieuNhap,
+    CTPN,
+    PhieuXuat,
+    CTPX,
+)
+from .serializers import (
+    ChiNhanhSerializer,
+    NhanVienSerializer,
+    KhoSerializer,
+    VatTuSerializer,
+    DatHangSerializer,
+    CTDDHSerializer,
+    PhieuNhapSerializer,
+    CTPNSerializer,
+    PhieuXuatSerializer,
+    CTPXSerializer,
+)
+from .routers import get_active_branch
+
+
+class ChiNhanhViewSet(viewsets.ModelViewSet):
+    queryset = ChiNhanh.objects.all()
+    serializer_class = ChiNhanhSerializer
+
+
+class NhanVienViewSet(viewsets.ModelViewSet):
+    queryset = NhanVien.objects.all()
+    serializer_class = NhanVienSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset().using('server3')
+        user = self.request.user if hasattr(self, 'request') else None
+        # If user in CongTy group, allow optional filter by ?macn=; else filter by active branch
+        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        branch = get_active_branch()
+        macn = self.request.query_params.get('macn') if is_congty else branch
+        if macn:
+            qs = qs.filter(MACN__MACN=macn)
+        return qs
+
+    def perform_create(self, serializer):
+        # Enforce that created NhanVien belongs to active branch for non-CongTy users
+        user = self.request.user
+        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        if not is_congty:
+            branch = get_active_branch()
+            if branch:
+                # Ensure MACN equals branch
+                macn = serializer.validated_data.get('MACN')
+                if macn and macn.MACN != branch:
+                    raise ValueError('Không được tạo nhân viên khác chi nhánh đang hoạt động')
+        serializer.save()
+
+
+class KhoViewSet(viewsets.ModelViewSet):
+    queryset = Kho.objects.all()
+    serializer_class = KhoSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset().using('server3')
+        user = self.request.user if hasattr(self, 'request') else None
+        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        branch = get_active_branch()
+        macn = self.request.query_params.get('macn') if is_congty else branch
+        if macn:
+            qs = qs.filter(MACN__MACN=macn)
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        if not is_congty:
+            branch = get_active_branch()
+            if branch:
+                macn = serializer.validated_data.get('MACN')
+                if macn and macn.MACN != branch:
+                    raise ValueError('Không được tạo kho khác chi nhánh đang hoạt động')
+        serializer.save()
+
+
+class VatTuViewSet(viewsets.ModelViewSet):
+    queryset = VatTu.objects.all()
+    serializer_class = VatTuSerializer
+
+
+class DatHangViewSet(viewsets.ModelViewSet):
+    queryset = DatHang.objects.all()
+    serializer_class = DatHangSerializer
+
+    @action(detail=True, methods=["get"], url_path="details")
+    def details(self, request, pk=None):
+        dathang = self.get_object()
+        qs = CTDDH.objects.filter(MasoDDH=dathang)
+        return Response(CTDDHSerializer(qs, many=True).data)
+
+
+class PhieuNhapViewSet(viewsets.ModelViewSet):
+    queryset = PhieuNhap.objects.all()
+    serializer_class = PhieuNhapSerializer
+
+    @action(detail=True, methods=["get"], url_path="details")
+    def details(self, request, pk=None):
+        pn = self.get_object()
+        qs = CTPN.objects.filter(MAPN=pn)
+        return Response(CTPNSerializer(qs, many=True).data)
+
+
+class PhieuXuatViewSet(viewsets.ModelViewSet):
+    queryset = PhieuXuat.objects.all()
+    serializer_class = PhieuXuatSerializer
+
+    @action(detail=True, methods=["get"], url_path="details")
+    def details(self, request, pk=None):
+        px = self.get_object()
+        qs = CTPX.objects.filter(MAPX=px)
+        return Response(CTPXSerializer(qs, many=True).data)
+
+
+class HealthRoutingViewSet(viewsets.ViewSet):
+    @action(detail=False, methods=["get"], url_path="status")
+    def status(self, request):
+        from django.db import connections
+        statuses = {}
+        for name in ["server1", "server2", "server3", "default"]:
+            try:
+                with connections[name].cursor() as cur:
+                    cur.execute("SELECT 1")
+                statuses[name] = "OK"
+            except Exception as e:
+                statuses[name] = f"ERROR: {e}"
+        branch = getattr(request, "active_branch", None)
+        return Response({"active_branch": branch, "databases": statuses})
+
+    @action(detail=False, methods=["post"], url_path="set-branch")
+    def set_branch(self, request):
+        # Persist chosen branch in session; middleware will pick it up if header absent
+        macn = request.data.get('branch')
+        if macn not in ('CN1', 'CN2'):
+            return Response({"detail": "branch phải là CN1 hoặc CN2"}, status=status.HTTP_400_BAD_REQUEST)
+        request.session['active_branch'] = macn
+        return Response({"active_branch": macn})

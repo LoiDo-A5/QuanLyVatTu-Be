@@ -103,7 +103,7 @@ Run migrations (from inside the app container)
 - docker compose exec app poetry run python manage.py makemigrations qlvt
 - docker compose exec app poetry run python manage.py migrate
 - docker compose exec app poetry run python manage.py migrate --database=server3 qlvt
-- docker compose exec app poetry run python manage.py migrate --database=server1 qlvt
+- docker compose exec app poetry run python manage.py migrate --database=server3 qlvt
 - docker compose exec app poetry run python manage.py migrate --database=server2 qlvt
 
 Notes
