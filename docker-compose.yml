@@ -11,23 +11,9 @@ services:
       - "8000:8000"
     command: ["poetry", "run", "daphne", "-p", "8000", "chatroom.asgi:application", "-b", "0.0.0.0"]
     environment:
-      - DATABASE_URL=postgres://myuser:mypassword@db:5432/mydatabase
       - REDIS_URL=redis://redis:6379/0
     depends_on:
-      - db
       - redis
-    networks:
-      - backend
-
-  db:
-    image: postgres:latest
-    container_name: csdlpt-db
-    environment:
-      - POSTGRES_DB=mydatabase
-      - POSTGRES_USER=myuser
-      - POSTGRES_PASSWORD=mypassword
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
     networks:
       - backend
 
@@ -40,9 +26,6 @@ services:
     networks:
       - backend
 
-volumes:
-  postgres_data:
-
 networks:
   backend:
-    driver: bridge
+    external: true

@@ -43,6 +43,7 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
 
     'accounts',
+    'qlvt',
     'corsheaders',
     'storages',
     'django_filters',
@@ -65,6 +66,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'corsheaders.middleware.CorsMiddleware',
+    'qlvt.middleware.ActiveBranchMiddleware',
 ]
 
 ROOT_URLCONF = 'chatroom.urls'
@@ -90,15 +92,46 @@ WSGI_APPLICATION = 'chatroom.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/3.2/ref/settings/#databases
 
+# We use three Postgres databases to represent three distributed fragments:
+# - server1: transactions for branch CN1
+# - server2: transactions for branch CN2
+# - server3: reference data (NhanVien, Kho) for both branches (also default)
 DATABASES = {
+    # Default points to server3 where shared reference data and auth tables live
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'mydatabase',
-        'USER': 'myuser',
-        'PASSWORD': 'mypassword',
-        'HOST': os.getenv('DB_HOST', 'db'),  # Fallback to 'db' if not specified
-        'PORT': '5432',
-    }
+        'NAME': os.getenv('DB3_NAME', 'db_server3'),
+        'USER': os.getenv('DB3_USER', 'user3'),
+        'PASSWORD': os.getenv('DB3_PASSWORD', 'pass3'),
+        # When running inside docker compose, use service name 'db3' on port 5432
+        # You can override via env DB3_HOST/DB3_PORT
+        'HOST': os.getenv('DB3_HOST', 'db3'),
+        'PORT': os.getenv('DB3_PORT', '5432'),
+    },
+    'server1': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB1_NAME', 'db_server1'),
+        'USER': os.getenv('DB1_USER', 'user1'),
+        'PASSWORD': os.getenv('DB1_PASSWORD', 'pass1'),
+        'HOST': os.getenv('DB1_HOST', 'db1'),
+        'PORT': os.getenv('DB1_PORT', '5432'),
+    },
+    'server2': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB2_NAME', 'db_server2'),
+        'USER': os.getenv('DB2_USER', 'user2'),
+        'PASSWORD': os.getenv('DB2_PASSWORD', 'pass2'),
+        'HOST': os.getenv('DB2_HOST', 'db2'),
+        'PORT': os.getenv('DB2_PORT', '5432'),
+    },
+    'server3': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB3_NAME', 'db_server3'),
+        'USER': os.getenv('DB3_USER', 'user3'),
+        'PASSWORD': os.getenv('DB3_PASSWORD', 'pass3'),
+        'HOST': os.getenv('DB3_HOST', 'db3'),
+        'PORT': os.getenv('DB3_PORT', '5432'),
+    },
 }
 
 # Password validation
@@ -145,6 +178,11 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 AUTH_USER_MODEL = 'accounts.User'
 
 SITE_ID = 1
+
+# Route app `qlvt` models to the appropriate database by branch
+DATABASE_ROUTERS = [
+    'qlvt.routers.BranchRouter',
+]
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
