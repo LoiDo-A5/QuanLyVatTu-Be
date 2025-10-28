@@ -47,7 +47,8 @@ class VatTuSerializer(serializers.ModelSerializer):
 class CTDDHSerializer(serializers.ModelSerializer):
     class Meta:
         model = CTDDH
-        fields = ['MasoDDH', 'MAVT', 'SOLUONG', 'DONGIA']
+        # For nested create under DatHang, MasoDDH comes from parent, so we don't require it here
+        fields = ['MAVT', 'SOLUONG', 'DONGIA']
 
 
 class DatHangSerializer(serializers.ModelSerializer):
