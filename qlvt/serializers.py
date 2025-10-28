@@ -70,7 +70,8 @@ class DatHangSerializer(serializers.ModelSerializer):
 class CTPNSerializer(serializers.ModelSerializer):
     class Meta:
         model = CTPN
-        fields = ['MAPN', 'MAVT', 'SOLUONG', 'DONGIA']
+        # For nested create under PhieuNhap, MAPN comes from parent, so we don't require it here
+        fields = ['MAVT', 'SOLUONG', 'DONGIA']
 
 
 class PhieuNhapSerializer(serializers.ModelSerializer):
