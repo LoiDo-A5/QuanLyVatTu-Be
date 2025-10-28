@@ -48,6 +48,8 @@ class NhanVienViewSet(viewsets.ModelViewSet):
         macn = self.request.query_params.get('macn') if is_congty else branch
         if macn:
             qs = qs.filter(MACN__MACN=macn)
+        # Exclude soft-deleted employees by default
+        qs = qs.filter(TRANGTHAIXOA=False)
         return qs
 
     def perform_create(self, serializer):
@@ -62,6 +64,19 @@ class NhanVienViewSet(viewsets.ModelViewSet):
                 if macn and macn.MACN != branch:
                     raise ValueError('Không được tạo nhân viên khác chi nhánh đang hoạt động')
         serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        Soft-delete NhanVien by setting TRANGTHAIXOA=True on server3.
+        This avoids cross-database cascading checks that can fail
+        because transactional tables (DatHang/PhieuNhap/PhieuXuat) live
+        on server1/server2 and the relation traversal may target the wrong DB.
+        """
+        instance = self.get_object()  # fetched from server3 via queryset
+        instance.TRANGTHAIXOA = True
+        # Ensure save happens on server3 explicitly
+        instance.save(using='server3', update_fields=['TRANGTHAIXOA'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class KhoViewSet(viewsets.ModelViewSet):
