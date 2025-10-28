@@ -140,7 +140,8 @@ class PhieuNhapSerializer(serializers.ModelSerializer):
 class CTPXSerializer(serializers.ModelSerializer):
     class Meta:
         model = CTPX
-        fields = ['MAPX', 'MAVT', 'SOLUONG', 'DONGIA']
+        # For nested create under PhieuXuat, MAPX comes from parent, so we don't require it here
+        fields = ['MAVT', 'SOLUONG', 'DONGIA']
 
 
 class PhieuXuatSerializer(serializers.ModelSerializer):

@@ -2,6 +2,8 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.contrib.auth.models import Group
+from django.db import connections
+from django.db.utils import ProgrammingError, OperationalError
 
 from .models import (
     ChiNhanh,
@@ -108,6 +110,66 @@ class KhoViewSet(viewsets.ModelViewSet):
 class VatTuViewSet(viewsets.ModelViewSet):
     queryset = VatTu.objects.all()
     serializer_class = VatTuSerializer
+
+    def get_queryset(self):
+        # Ensure reads for VatTu always query server3
+        return super().get_queryset().using('server3')
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        Custom delete to avoid Django's deletion collector traversing cross-DB
+        relations (CTDDH/CTPN/CTPX) which do not exist on server3.
+
+        Policy: If material is referenced in any transactional table in
+        server1 or server2, block deletion. Otherwise, do a raw SQL delete on
+        server3 to bypass collector.
+        """
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk', None)
+        if pk is None:
+            return Response({"detail": "Thiếu mã vật tư"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Check references across shards (tolerate shards not yet migrated)
+        def safe_count(alias, model):
+            try:
+                return model.objects.using(alias).filter(MAVT=pk).count()
+            except (ProgrammingError, OperationalError):
+                return 0
+        ref_counts = (
+            safe_count('server1', CTDDH) + safe_count('server1', CTPN) + safe_count('server1', CTPX) +
+            safe_count('server2', CTDDH) + safe_count('server2', CTPN) + safe_count('server2', CTPX)
+        )
+
+        if ref_counts > 0:
+            return Response({
+                "detail": "Không thể xóa vật tư vì đang được tham chiếu trong chứng từ."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Raw delete on server3 to bypass collector
+        table = VatTu._meta.db_table  # "VatTu"
+        with connections['server3'].cursor() as cur:
+            cur.execute(f'DELETE FROM "{table}" WHERE "MAVT" = %s', [pk])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_destroy(self, instance):
+        """If DRF calls the default destroy path, use the same safe deletion."""
+        pk = getattr(instance, 'pk', None) or getattr(instance, 'MAVT', None)
+        if not pk:
+            return
+        # Cross-shard reference checks (tolerate shards not yet migrated)
+        def safe_count(alias, model):
+            try:
+                return model.objects.using(alias).filter(MAVT=pk).count()
+            except (ProgrammingError, OperationalError):
+                return 0
+        ref_counts = (
+            safe_count('server1', CTDDH) + safe_count('server1', CTPN) + safe_count('server1', CTPX) +
+            safe_count('server2', CTDDH) + safe_count('server2', CTPN) + safe_count('server2', CTPX)
+        )
+        if ref_counts > 0:
+            raise ValueError('Không thể xóa vật tư vì đang được tham chiếu trong chứng từ.')
+        table = VatTu._meta.db_table
+        with connections['server3'].cursor() as cur:
+            cur.execute(f'DELETE FROM "{table}" WHERE "MAVT" = %s', [pk])
 
 
 class DatHangViewSet(viewsets.ModelViewSet):
