@@ -14,6 +14,7 @@ from pathlib import Path
 import os
 from dotenv import load_dotenv
 from datetime import timedelta
+from corsheaders.defaults import default_headers, default_methods
 
 load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -58,6 +59,8 @@ AWS_S3_REGION_NAME = os.getenv('AWS_S3_REGION_NAME')
 DEFAULT_FILE_STORAGE = 'storages.backends.s3boto3.S3Boto3Storage'
 
 MIDDLEWARE = [
+    # CORS should be as high as possible, especially before CommonMiddleware
+    'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -65,7 +68,6 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'corsheaders.middleware.CorsMiddleware',
     'qlvt.middleware.ActiveBranchMiddleware',
 ]
 
@@ -243,6 +245,15 @@ LOGGING = {
 }
 
 CORS_ALLOW_ALL_ORIGINS = True
+
+# Ensure preflight allows the custom X-Branch header used for DB routing
+CORS_ALLOW_HEADERS = list(default_headers) + [
+    'x-branch',
+    'X-Branch',
+]
+
+# Explicitly allow common HTTP methods for CORS preflight clarity
+CORS_ALLOW_METHODS = list(default_methods)
 
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(seconds=36000),
