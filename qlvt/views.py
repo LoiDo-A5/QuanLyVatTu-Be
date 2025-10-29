@@ -608,3 +608,164 @@ class ReportsViewSet(viewsets.ViewSet):
             'count': len(results),
             'results': results,
         })
+
+    @action(detail=False, methods=["get"], url_path="employee-activity")
+    def employee_activity(self, request):
+        """
+        Báo cáo tình hình hoạt động của 1 nhân viên trong 1 khoảng thời gian, nhóm theo tháng.
+        Query: manv (required), from (YYYY-MM-DD), to (YYYY-MM-DD)
+        Role:
+        - CongTy/Admin: tổng hợp từ cả 2 chi nhánh
+        - ChiNhanh/User: chỉ dữ liệu kho thuộc chi nhánh của user (theo MAKHO list)
+        Output:
+        {
+          manv, employee_name, from, to, generated_on,
+          sections: [ { year, month, items: [ { date, so_phieu, loai, khachhang, tenvt, soluong, dongia, trigia } ], subtotal_qty, subtotal_value } ],
+          grand_qty, grand_value
+        }
+        """
+        import datetime as dt
+        from .models import CTPN, PhieuNhap, CTPX, PhieuXuat, VatTu, NhanVien, Kho as KhoModel
+
+        try:
+            manv = int(request.query_params.get('manv'))
+        except Exception:
+            return Response({"detail": "Thiếu hoặc sai manv"}, status=status.HTTP_400_BAD_REQUEST)
+        d_from = request.query_params.get('from') or '1900-01-01'
+        d_to = request.query_params.get('to') or '2100-12-31'
+        try:
+            start_date = dt.datetime.strptime(d_from, '%Y-%m-%d').date()
+            end_date = dt.datetime.strptime(d_to, '%Y-%m-%d').date()
+        except Exception:
+            return Response({"detail": "from/to phải dạng YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Role and branch
+        user = request.user
+        is_congty = bool(getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)))
+        branch = get_active_branch()
+        makho_list = None
+        if not is_congty:
+            # Resolve branch from user profile if needed
+            if branch not in ('CN1', 'CN2'):
+                try:
+                    from .models import UserProfile
+                    profile = UserProfile.objects.using('server3').select_related('MACN').get(user=user)
+                    code = str(getattr(getattr(profile, 'MACN', None), 'MACN', '') or '').strip().upper()
+                    if code in ('CN1', 'CN2'):
+                        branch = code
+                except Exception:
+                    branch = 'CN1'
+            try:
+                makho_list = list(KhoModel.objects.using('server3').filter(MACN__MACN=branch).values_list('MAKHO', flat=True))
+            except Exception:
+                makho_list = []
+
+        # Employee name from server3
+        emp_name = None
+        try:
+            nv = NhanVien.objects.using('server3').filter(MANV=manv).values('HO', 'TEN').first()
+            if nv:
+                emp_name = f"{nv['HO']} {nv['TEN']}".strip()
+        except Exception:
+            pass
+
+        # Build items from both import and export
+        def shard_items(alias: str):
+            rows = []
+            # Nhap
+            try:
+                qn = CTPN.objects.using(alias).filter(
+                    MAPN__NGAY__range=(start_date, end_date),
+                    MAPN__MANV=manv,
+                )
+                if not is_congty:
+                    qn = qn.filter(MAPN__MAKHO__in=(makho_list or []))
+                # join supplier via MAPN__MasoDDH__NhaCC within shard
+                for r in qn.values('MAPN__NGAY', 'MAPN__MAPN', 'MAVT', 'SOLUONG', 'DONGIA', 'MAPN__MasoDDH__NhaCC'):
+                    rows.append({
+                        'date': r['MAPN__NGAY'],
+                        'so_phieu': r['MAPN__MAPN'],
+                        'loai': 'Nhập',
+                        'khachhang': r.get('MAPN__MasoDDH__NhaCC') or '',
+                        'MAVT': r['MAVT'],
+                        'soluong': r['SOLUONG'],
+                        'dongia': r['DONGIA'],
+                        'trigia': float(r['SOLUONG']) * float(r['DONGIA'] or 0),
+                    })
+            except Exception:
+                pass
+            # Xuat
+            try:
+                qx = CTPX.objects.using(alias).filter(
+                    MAPX__NGAY__range=(start_date, end_date),
+                    MAPX__MANV=manv,
+                )
+                if not is_congty:
+                    qx = qx.filter(MAPX__MAKHO__in=(makho_list or []))
+                for r in qx.values('MAPX__NGAY', 'MAPX__MAPX', 'MAVT', 'SOLUONG', 'DONGIA', 'MAPX__HOTENKH'):
+                    rows.append({
+                        'date': r['MAPX__NGAY'],
+                        'so_phieu': r['MAPX__MAPX'],
+                        'loai': 'Xuất',
+                        'khachhang': r.get('MAPX__HOTENKH') or '',
+                        'MAVT': r['MAVT'],
+                        'soluong': r['SOLUONG'],
+                        'dongia': r['DONGIA'],
+                        'trigia': float(r['SOLUONG']) * float(r['DONGIA'] or 0),
+                    })
+            except Exception:
+                pass
+            return rows
+
+        items = []
+        for alias in ['server1', 'server2']:
+            items.extend(shard_items(alias))
+
+        # Attach TENVT from server3
+        mavts = list({it['MAVT'] for it in items})
+        name_map = {}
+        if mavts:
+            try:
+                name_map = {v['MAVT']: v['TENVT'] for v in VatTu.objects.using('server3').filter(MAVT__in=mavts).values('MAVT', 'TENVT')}
+            except Exception:
+                name_map = {}
+        for it in items:
+            it['tenvt'] = name_map.get(it['MAVT'])
+
+        # Group by month
+        sections_map = {}
+        grand_qty = 0
+        grand_value = 0.0
+        for it in items:
+            d = it['date']
+            try:
+                year = d.year
+                month = d.month
+            except Exception:
+                # date as string
+                dtp = dt.datetime.strptime(str(d), '%Y-%m-%d').date()
+                year, month = dtp.year, dtp.month
+            key = (year, month)
+            sec = sections_map.get(key)
+            if not sec:
+                sec = {'year': year, 'month': month, 'items': [], 'subtotal_qty': 0, 'subtotal_value': 0.0}
+                sections_map[key] = sec
+            sec['items'].append(it)
+            sec['subtotal_qty'] += it.get('soluong') or 0
+            sec['subtotal_value'] += it.get('trigia') or 0.0
+            grand_qty += it.get('soluong') or 0
+            grand_value += it.get('trigia') or 0.0
+
+        sections = sorted(sections_map.values(), key=lambda s: (s['year'], s['month']))
+
+        payload = {
+            'manv': manv,
+            'employee_name': emp_name,
+            'from': str(start_date),
+            'to': str(end_date),
+            'generated_on': str(dt.date.today()),
+            'sections': sections,
+            'grand_qty': grand_qty,
+            'grand_value': grand_value,
+        }
+        return Response(payload)
