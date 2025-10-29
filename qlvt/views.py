@@ -412,7 +412,27 @@ class ReportsViewSet(viewsets.ViewSet):
         if not is_congty:
             # Ensure branch is resolved for ChiNhanh/User
             if branch not in ('CN1', 'CN2'):
-                branch = 'CN1'
+                # Try resolving from UserProfile on server3
+                try:
+                    from .models import UserProfile
+                    profile = UserProfile.objects.using('server3').select_related('MACN').get(user=user)
+                    code = str(getattr(getattr(profile, 'MACN', None), 'MACN', '') or '').strip().upper()
+                    if code in ('CN1', 'CN2'):
+                        branch = code
+                except Exception:
+                    # Fallback default to CN1
+                    branch = 'CN1'
+
+        shard_stats = { 'server1': 0, 'server2': 0 }
+
+        # For ChiNhanh/User, prefetch list of warehouse codes (MAKHO) for their branch from server3
+        makho_list = None
+        if not is_congty:
+            try:
+                from .models import Kho as KhoModel
+                makho_list = list(KhoModel.objects.using('server3').filter(MACN__MACN=branch).values_list('MAKHO', flat=True))
+            except Exception:
+                makho_list = []
 
         def shard_query(alias: str):
             try:
@@ -423,7 +443,8 @@ class ReportsViewSet(viewsets.ViewSet):
                         .filter(MAPN__NGAY__range=(start_date, end_date))
                     )
                     if not is_congty:
-                        qs = qs.filter(MAPN__MAKHO__MACN__MACN=branch)
+                        # Avoid cross-DB join: filter by MAKHO code list
+                        qs = qs.filter(MAPN__MAKHO__in=(makho_list or []))
                     agg = (
                         qs.annotate(year=ExtractYear('MAPN__NGAY'), month=ExtractMonth('MAPN__NGAY'))
                           .values('year', 'month', 'MAVT')
@@ -438,7 +459,7 @@ class ReportsViewSet(viewsets.ViewSet):
                         .filter(MAPX__NGAY__range=(start_date, end_date))
                     )
                     if not is_congty:
-                        qs = qs.filter(MAPX__MAKHO__MACN__MACN=branch)
+                        qs = qs.filter(MAPX__MAKHO__in=(makho_list or []))
                     agg = (
                         qs.annotate(year=ExtractYear('MAPX__NGAY'), month=ExtractMonth('MAPX__NGAY'))
                           .values('year', 'month', 'MAVT')
@@ -447,7 +468,9 @@ class ReportsViewSet(viewsets.ViewSet):
                               total_value=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())),
                           )
                     )
-                return list(agg)
+                rows = list(agg)
+                shard_stats[alias] = len(rows)
+                return rows
             except Exception:
                 return []
 
@@ -489,13 +512,16 @@ class ReportsViewSet(viewsets.ViewSet):
         # Sort by year, month, TENVT
         results.sort(key=lambda x: (x.get('year') or 0, x.get('month') or 0, (x.get('TENVT') or '')))
 
-        return Response({
+        payload = {
             'type': io_type,
             'from': str(start_date)[:7],
             'to': str(end_date)[:7],
             'count': len(results),
             'results': results,
-        })
+            'scope': 'all' if is_congty else branch,
+            'shard_hits': shard_stats,
+        }
+        return Response(payload)
 
     @action(detail=False, methods=["get"], url_path="orders-no-receipts")
     def orders_no_receipts(self, request):
