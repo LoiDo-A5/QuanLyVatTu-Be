@@ -9,6 +9,7 @@ from .views import (
     PhieuNhapViewSet,
     PhieuXuatViewSet,
     HealthRoutingViewSet,
+    ReportsViewSet,
 )
 
 router = DefaultRouter()
@@ -23,6 +24,8 @@ router.register(r'phieunhap', PhieuNhapViewSet, basename='phieunhap')
 router.register(r'phieuxuat', PhieuXuatViewSet, basename='phieuxuat')
 # Health check
 router.register(r'health', HealthRoutingViewSet, basename='health')
+# Reports
+router.register(r'reports', ReportsViewSet, basename='reports')
 
 urlpatterns = [
     path('', include(router.urls)),

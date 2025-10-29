@@ -302,3 +302,60 @@ class HealthRoutingViewSet(viewsets.ViewSet):
             return Response({"detail": "branch phải là CN1 hoặc CN2"}, status=status.HTTP_400_BAD_REQUEST)
         request.session['active_branch'] = macn
         return Response({"active_branch": macn})
+
+
+class ReportsViewSet(viewsets.ViewSet):
+    """
+    Reporting endpoints.
+    - employees: return list of employees ordered by TEN asc, HO asc.
+      Branch selection:
+        * CongTy/Admin: may specify ?branch=CN1|CN2, default to current active branch if not provided.
+        * ChiNhanh/User: forced to their resolved branch (from profile/active).
+    """
+
+    def _resolve_branch_for_report(self, request):
+        # start from current or default
+        branch = getattr(request, 'active_branch', None) or get_active_branch() or 'CN1'
+        user = getattr(request, 'user', None)
+        chosen = request.query_params.get('branch')
+        if chosen:
+            chosen = chosen.strip().upper()
+        # DRF auth already executed, so we can trust request.user
+        if getattr(user, 'is_authenticated', False):
+            groups = set(getattr(user, 'groups', None).values_list('name', flat=True)) if getattr(user, 'groups', None) else set()
+            if ('CongTy' in groups) or ('Admin' in groups) or getattr(user, 'is_superuser', False):
+                if chosen in {'CN1', 'CN2'}:
+                    branch = chosen
+            else:
+                # ChiNhanh/User: respect request.active_branch that middleware/view set earlier
+                if branch not in {'CN1', 'CN2'}:
+                    branch = 'CN1'
+        if branch not in {'CN1', 'CN2'}:
+            branch = 'CN1'
+        set_active_branch(branch)
+        request.active_branch = branch
+        return branch
+
+    @action(detail=False, methods=["get"], url_path="employees")
+    def employees(self, request):
+        from .models import NhanVien
+        branch = self._resolve_branch_for_report(request)
+        # Query employees from reference DB (server3) filtered by selected branch
+        qs = (
+            NhanVien.objects.using('server3')
+            .filter(MACN__MACN=branch)
+            .order_by('TEN', 'HO')
+        )
+        data = list(
+            qs.values('MANV', 'HO', 'TEN', 'DIACHI', 'NGAYSINH', 'LUONG', 'MACN')
+        )
+        resp = Response({
+            'branch': branch,
+            'count': len(data),
+            'results': data,
+        })
+        try:
+            resp['X-Active-Branch'] = branch
+        except Exception:
+            pass
+        return resp
