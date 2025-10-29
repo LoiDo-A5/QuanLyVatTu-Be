@@ -523,6 +523,110 @@ class ReportsViewSet(viewsets.ViewSet):
         }
         return Response(payload)
 
+    @action(detail=False, methods=["get"], url_path="summary-io")
+    def summary_io(self, request):
+        """
+        BẢNG TỔNG HỢP NHẬP XUẤT theo ngày trong khoảng thời gian.
+        Params: from=YYYY-MM-DD, to=YYYY-MM-DD
+        Role:
+        - CongTy/Admin: tổng hợp cả 2 chi nhánh
+        - ChiNhanh/User: chỉ dữ liệu thuộc chi nhánh của user (lọc theo MAKHO list từ server3)
+        Returns: {
+          from, to,
+          results: [ { date, import_amount, import_percent, export_amount, export_percent } ],
+          total_import, total_export
+        }
+        """
+        import datetime as dt
+        from .models import CTPN, CTPX, Kho as KhoModel
+        d_from = request.query_params.get('from') or '1900-01-01'
+        d_to = request.query_params.get('to') or '2100-12-31'
+        try:
+            start_date = dt.datetime.strptime(d_from, '%Y-%m-%d').date()
+            end_date = dt.datetime.strptime(d_to, '%Y-%m-%d').date()
+        except Exception:
+            return Response({"detail": "from/to phải dạng YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Role and branch
+        user = request.user
+        is_congty = bool(getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)))
+        branch = get_active_branch()
+        makho_list = None
+        if not is_congty:
+            if branch not in ('CN1', 'CN2'):
+                # Resolve from profile
+                try:
+                    from .models import UserProfile
+                    profile = UserProfile.objects.using('server3').select_related('MACN').get(user=user)
+                    code = str(getattr(getattr(profile, 'MACN', None), 'MACN', '') or '').strip().upper()
+                    if code in ('CN1', 'CN2'):
+                        branch = code
+                except Exception:
+                    branch = 'CN1'
+            try:
+                makho_list = list(KhoModel.objects.using('server3').filter(MACN__MACN=branch).values_list('MAKHO', flat=True))
+            except Exception:
+                makho_list = []
+
+        # Aggregate per day per shard
+        daily = {}
+        def add_day(d: str, imp: float, exp: float):
+            row = daily.get(d)
+            if not row:
+                row = {'date': d, 'import_amount': 0.0, 'export_amount': 0.0}
+                daily[d] = row
+            row['import_amount'] += float(imp or 0)
+            row['export_amount'] += float(exp or 0)
+
+        from django.db.models.functions import TruncDate
+        for alias in ['server1', 'server2']:
+            # Nhập amounts per day
+            try:
+                qn = CTPN.objects.using(alias).filter(MAPN__NGAY__range=(start_date, end_date))
+                if not is_congty:
+                    qn = qn.filter(MAPN__MAKHO__in=(makho_list or []))
+                aggn = (
+                    qn.annotate(day=TruncDate('MAPN__NGAY'))
+                      .values('day')
+                      .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
+                )
+                for r in aggn:
+                    add_day(str(r['day']), r.get('amount') or 0, 0)
+            except Exception:
+                pass
+            # Xuất amounts per day
+            try:
+                qx = CTPX.objects.using(alias).filter(MAPX__NGAY__range=(start_date, end_date))
+                if not is_congty:
+                    qx = qx.filter(MAPX__MAKHO__in=(makho_list or []))
+                aggx = (
+                    qx.annotate(day=TruncDate('MAPX__NGAY'))
+                      .values('day')
+                      .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
+                )
+                for r in aggx:
+                    add_day(str(r['day']), 0, r.get('amount') or 0)
+            except Exception:
+                pass
+
+        # Compute totals and percentages
+        rows = list(daily.values())
+        rows.sort(key=lambda x: x['date'])
+        total_import = sum(x['import_amount'] for x in rows)
+        total_export = sum(x['export_amount'] for x in rows)
+        for x in rows:
+            x['import_percent'] = (x['import_amount'] / total_import * 100.0) if total_import else 0.0
+            x['export_percent'] = (x['export_amount'] / total_export * 100.0) if total_export else 0.0
+
+        return Response({
+            'from': str(start_date),
+            'to': str(end_date),
+            'results': rows,
+            'total_import': total_import,
+            'total_export': total_export,
+            'scope': 'all' if is_congty else branch,
+        })
+
     @action(detail=False, methods=["get"], url_path="orders-no-receipts")
     def orders_no_receipts(self, request):
         """
