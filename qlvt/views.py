@@ -4,6 +4,8 @@ from rest_framework.response import Response
 from django.contrib.auth.models import Group
 from django.db import connections
 from django.db.utils import ProgrammingError, OperationalError
+from django.db.models import Sum, F, IntegerField, FloatField, ExpressionWrapper
+from django.db.models.functions import ExtractYear, ExtractMonth
 
 from .models import (
     ChiNhanh,
@@ -359,3 +361,224 @@ class ReportsViewSet(viewsets.ViewSet):
         except Exception:
             pass
         return resp
+
+    @action(detail=False, methods=["get"], url_path="materials")
+    def materials(self, request):
+        """
+        List all materials for the entire company, ordered by TENVT asc.
+        Always read from reference database server3; no branch filtering.
+        """
+        from .models import VatTu
+        qs = VatTu.objects.using('server3').all().order_by('TENVT')
+        data = list(qs.values('MAVT', 'TENVT', 'DVT', 'SoLuongTon'))
+        return Response({
+            'count': len(data),
+            'results': data,
+        })
+
+    @action(detail=False, methods=["get"], url_path="monthly-io")
+    def monthly_io(self, request):
+        """
+        Bảng kê chi tiết số lượng – trị giá hàng nhập hoặc xuất theo từng tháng
+        trong khoảng thời gian chọn. Role rules:
+        - ChiNhanh/User: dữ liệu thuộc chi nhánh của user
+        - CongTy/Admin: dữ liệu tổng hợp của 2 chi nhánh (gộp server1 + server2)
+
+        Query params:
+        - type: 'in' | 'out'
+        - from: 'YYYY-MM' (inclusive, default: 1900-01)
+        - to:   'YYYY-MM' (inclusive, default: 2100-12)
+        Returns: [{ year, month, MAVT, TENVT, total_qty, total_value }]
+        """
+        import datetime as dt
+        from .models import CTPN, PhieuNhap, CTPX, PhieuXuat, VatTu
+
+        io_type = (request.query_params.get('type') or 'in').strip().lower()
+        y_from, m_from = (request.query_params.get('from') or '1900-01').split('-')[:2]
+        y_to, m_to = (request.query_params.get('to') or '2100-12').split('-')[:2]
+        try:
+            start_date = dt.date(int(y_from), int(m_from), 1)
+            # Compute end of month for y_to-m_to by taking first day next month minus 1
+            end_year = int(y_to) + (1 if int(m_to) == 12 else 0)
+            end_month = 1 if int(m_to) == 12 else int(m_to) + 1
+            end_date = dt.date(end_year, end_month, 1) - dt.timedelta(days=1)
+        except Exception:
+            return Response({"detail": "from/to phải dạng YYYY-MM"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Determine role and branch
+        user = request.user
+        is_congty = bool(getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)))
+        branch = get_active_branch()
+        if not is_congty:
+            # Ensure branch is resolved for ChiNhanh/User
+            if branch not in ('CN1', 'CN2'):
+                branch = 'CN1'
+
+        def shard_query(alias: str):
+            try:
+                if io_type == 'in':
+                    # CTPN join PhieuNhap by MAPN; filter PN.NGAY in range and (branch via PN.MAKHO.MACN)
+                    qs = (
+                        CTPN.objects.using(alias)
+                        .filter(MAPN__NGAY__range=(start_date, end_date))
+                    )
+                    if not is_congty:
+                        qs = qs.filter(MAPN__MAKHO__MACN__MACN=branch)
+                    agg = (
+                        qs.annotate(year=ExtractYear('MAPN__NGAY'), month=ExtractMonth('MAPN__NGAY'))
+                          .values('year', 'month', 'MAVT')
+                          .annotate(
+                              total_qty=Sum('SOLUONG'),
+                              total_value=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())),
+                          )
+                    )
+                else:
+                    qs = (
+                        CTPX.objects.using(alias)
+                        .filter(MAPX__NGAY__range=(start_date, end_date))
+                    )
+                    if not is_congty:
+                        qs = qs.filter(MAPX__MAKHO__MACN__MACN=branch)
+                    agg = (
+                        qs.annotate(year=ExtractYear('MAPX__NGAY'), month=ExtractMonth('MAPX__NGAY'))
+                          .values('year', 'month', 'MAVT')
+                          .annotate(
+                              total_qty=Sum('SOLUONG'),
+                              total_value=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())),
+                          )
+                    )
+                return list(agg)
+            except Exception:
+                return []
+
+        results = []
+        if is_congty:
+            # Sum across server1 and server2 by (year, month, MAVT)
+            tmp = {}
+            for alias in ['server1', 'server2']:
+                for row in shard_query(alias):
+                    key = (row['year'], row['month'], row['MAVT'])
+                    acc = tmp.get(key, {'year': row['year'], 'month': row['month'], 'MAVT': row['MAVT'], 'total_qty': 0, 'total_value': 0.0})
+                    acc['total_qty'] = (acc['total_qty'] or 0) + (row.get('total_qty') or 0)
+                    acc['total_value'] = float(acc.get('total_value') or 0) + float(row.get('total_value') or 0)
+                    tmp[key] = acc
+            results = list(tmp.values())
+        else:
+            # Only from the shard that corresponds to branch; but data split by both shards per business? Safer to merge both, filter by branch done above
+            tmp = {}
+            for alias in ['server1', 'server2']:
+                for row in shard_query(alias):
+                    key = (row['year'], row['month'], row['MAVT'])
+                    acc = tmp.get(key, {'year': row['year'], 'month': row['month'], 'MAVT': row['MAVT'], 'total_qty': 0, 'total_value': 0.0})
+                    acc['total_qty'] = (acc['total_qty'] or 0) + (row.get('total_qty') or 0)
+                    acc['total_value'] = float(acc.get('total_value') or 0) + float(row.get('total_value') or 0)
+                    tmp[key] = acc
+            results = list(tmp.values())
+
+        # Attach TENVT from server3
+        mavts = list({r['MAVT'] for r in results if r.get('MAVT')})
+        name_map = {}
+        if mavts:
+            try:
+                name_map = {v['MAVT']: v['TENVT'] for v in VatTu.objects.using('server3').filter(MAVT__in=mavts).values('MAVT', 'TENVT')}
+            except Exception:
+                name_map = {}
+        for r in results:
+            r['TENVT'] = name_map.get(r['MAVT'])
+
+        # Sort by year, month, TENVT
+        results.sort(key=lambda x: (x.get('year') or 0, x.get('month') or 0, (x.get('TENVT') or '')))
+
+        return Response({
+            'type': io_type,
+            'from': str(start_date)[:7],
+            'to': str(end_date)[:7],
+            'count': len(results),
+            'results': results,
+        })
+
+    @action(detail=False, methods=["get"], url_path="orders-no-receipts")
+    def orders_no_receipts(self, request):
+        """
+        Danh sách các đơn đặt hàng chưa có phiếu nhập.
+        Output rows:
+        - MasoDDH, NgayLap, NhaCC, HoTenNhanVien, TenVatTu, SoLuongDat, DonGia
+
+        Role:
+        - ChiNhanh/User: chỉ dữ liệu chi nhánh của user
+        - CongTy/Admin: tổng hợp cả 2 chi nhánh
+        """
+        from .models import DatHang, CTDDH, PhieuNhap, NhanVien, VatTu
+
+        # Determine role and branch
+        user = request.user
+        is_congty = bool(getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)))
+        branch = get_active_branch()
+        if not is_congty and branch not in ('CN1', 'CN2'):
+            branch = 'CN1'
+
+        def shard_rows(alias: str):
+            try:
+                dh_qs = DatHang.objects.using(alias).all()
+                if not is_congty:
+                    # filter by branch using related warehouse's branch
+                    dh_qs = dh_qs.filter(MAKHO__MACN__MACN=branch)
+                # exclude orders that have any receipt (PhieuNhap) referencing them
+                pn_masoddh = PhieuNhap.objects.using(alias).values('MasoDDH')
+                dh_qs = dh_qs.exclude(MasoDDH__in=pn_masoddh)
+
+                masters = list(dh_qs.values('MasoDDH', 'NGAY', 'NhaCC', 'MANV'))
+                if not masters:
+                    return []
+                order_ids = [m['MasoDDH'] for m in masters]
+                details = list(CTDDH.objects.using(alias).filter(MasoDDH__in=order_ids).values('MasoDDH', 'MAVT', 'SOLUONG', 'DONGIA'))
+                # maps
+                master_map = {m['MasoDDH']: m for m in masters}
+                manvs = list({m['MANV'] for m in masters if m.get('MANV') is not None})
+                mavts = list({d['MAVT'] for d in details if d.get('MAVT')})
+                name_nv = {}
+                name_vt = {}
+                if manvs:
+                    try:
+                        name_nv = {r['MANV']: (r['HO'] + ' ' + r['TEN']).strip() for r in NhanVien.objects.using('server3').filter(MANV__in=manvs).values('MANV', 'HO', 'TEN')}
+                    except Exception:
+                        name_nv = {}
+                if mavts:
+                    try:
+                        name_vt = {r['MAVT']: r['TENVT'] for r in VatTu.objects.using('server3').filter(MAVT__in=mavts).values('MAVT', 'TENVT')}
+                    except Exception:
+                        name_vt = {}
+
+                rows = []
+                for d in details:
+                    m = master_map.get(d['MasoDDH'])
+                    if not m:
+                        continue
+                    rows.append({
+                        'MasoDDH': d['MasoDDH'],
+                        'NgayLap': m.get('NGAY'),
+                        'NhaCC': m.get('NhaCC'),
+                        'HoTenNhanVien': name_nv.get(m.get('MANV')), 
+                        'TenVatTu': name_vt.get(d.get('MAVT')),
+                        'SoLuongDat': d.get('SOLUONG'),
+                        'DonGia': d.get('DONGIA'),
+                    })
+                return rows
+            except Exception:
+                return []
+
+        results = []
+        if is_congty:
+            for alias in ['server1', 'server2']:
+                results.extend(shard_rows(alias))
+        else:
+            # Pull from both shards, but dh_qs filtered by branch above ensures only this branch
+            for alias in ['server1', 'server2']:
+                results.extend(shard_rows(alias))
+
+        # Sort by order date asc then MasoDDH asc
+        results.sort(key=lambda r: (str(r.get('NgayLap') or ''), r.get('MasoDDH') or ''))
+        return Response({
+            'count': len(results),
+            'results': results,
+        })
