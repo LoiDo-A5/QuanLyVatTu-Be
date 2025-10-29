@@ -2,6 +2,9 @@ from django.utils.deprecation import MiddlewareMixin
 from django.contrib.auth.models import Group
 from .routers import set_active_branch
 from .models import UserProfile
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class ActiveBranchMiddleware(MiddlewareMixin):
@@ -27,19 +30,42 @@ class ActiveBranchMiddleware(MiddlewareMixin):
         # Enforce by group: CongTy can switch; ChiNhanh/User locked to profile branch
         user = getattr(request, 'user', None)
         if getattr(user, 'is_authenticated', False):
+            try:
+                group_names = list(getattr(user, 'groups', None).values_list('name', flat=True)) if getattr(user, 'groups', None) else []
+            except Exception:
+                group_names = []
             # CongTy or Admin (or superuser) can switch
             if getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)):
                 # allow header/session choice
                 pass
             elif getattr(user, 'groups', None) and user.groups.filter(name__in=['ChiNhanh', 'User']).exists():
                 try:
-                    profile = UserProfile.objects.select_related('MACN').get(user=user)
-                    if profile.MACN and profile.MACN.MACN in {'CN1', 'CN2'}:
-                        branch = profile.MACN.MACN
+                    print(f"[ActiveBranchMiddleware] Start resolve: user={getattr(user,'username',None)} groups={group_names} current_branch={branch}")
+                    # Always read UserProfile from server3 where auth/reference data resides
+                    profile = UserProfile.objects.using('server3').select_related('MACN').get(user=user)
+                    raw_macn = getattr(getattr(profile, 'MACN', None), 'MACN', None)
+                    print(f"[ActiveBranchMiddleware] Profile MACN raw={raw_macn}")
+                    if profile.MACN:
+                        code = str(raw_macn or '').strip().upper()
+                        print(f"[ActiveBranchMiddleware] Profile MACN normalized={code}")
+                        if code in {'CN1', 'CN2'}:
+                            branch = code
+                            try:
+                                # Persist to session so subsequent requests also use this branch
+                                request.session['active_branch'] = branch
+                            except Exception as sess_e:
+                                print(f"[ActiveBranchMiddleware] Failed to persist session active_branch: {sess_e}")
+                    logger.info("ActiveBranchMiddleware: user=%s groups=%s profile_macn=%s normalized=%s final_branch=%s", getattr(user, 'username', None), group_names, raw_macn, locals().get('code', None), branch)
+                    print(f"[ActiveBranchMiddleware] Final branch={branch}")
                 except UserProfile.DoesNotExist:
                     # No profile set; keep current branch (defaults to CN1)
-                    pass
-
+                    logger.info("ActiveBranchMiddleware: user=%s groups=%s no_profile final_branch=%s", getattr(user, 'username', None), group_names, branch)
+                    print(f"[ActiveBranchMiddleware] No UserProfile for user={getattr(user,'username',None)}, keep branch={branch}")
+                except Exception as e:
+                    # Catch-all to surface unexpected issues in logs
+                    logger.exception("ActiveBranchMiddleware: unexpected error while resolving branch for user=%s", getattr(user, 'username', None))
+                    print(f"[ActiveBranchMiddleware] Exception while resolving branch: {e}")
+        
         set_active_branch(branch)
         # Attach to request for downstream views
         request.active_branch = branch

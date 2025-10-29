@@ -29,7 +29,8 @@ from .serializers import (
     PhieuXuatSerializer,
     CTPXSerializer,
 )
-from .routers import get_active_branch
+from .routers import get_active_branch, set_active_branch
+from .models import UserProfile
 from .permissions import RolePermission
 
 
@@ -217,12 +218,47 @@ class PhieuXuatViewSet(viewsets.ModelViewSet):
 
 
 class HealthRoutingViewSet(viewsets.ViewSet):
+    def _resolve_active_branch_post_auth(self, request):
+        """
+        Ensure active branch is computed AFTER DRF authentication (e.g., JWT),
+        since Django middleware runs before DRF auth and request.user may be Anonymous.
+        This mirrors the logic in ActiveBranchMiddleware for ChiNhanh/User.
+        """
+        user = getattr(request, 'user', None)
+        branch = getattr(request, 'active_branch', None) or get_active_branch()
+        if branch not in ("CN1", "CN2"):
+            branch = "CN1"
+        try:
+            if getattr(user, 'is_authenticated', False):
+                # CongTy/Admin keep chosen branch (header/session) as in middleware
+                if getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)):
+                    pass
+                # ChiNhanh/User: lock to profile MACN from server3
+                elif getattr(user, 'groups', None) and user.groups.filter(name__in=['ChiNhanh', 'User']).exists():
+                    try:
+                        profile = UserProfile.objects.using('server3').select_related('MACN').get(user=user)
+                        if profile.MACN:
+                            code = str(getattr(profile.MACN, 'MACN', '') or '').strip().upper()
+                            if code in {"CN1", "CN2"}:
+                                branch = code
+                                try:
+                                    request.session['active_branch'] = branch
+                                except Exception:
+                                    pass
+                    except UserProfile.DoesNotExist:
+                        pass
+        finally:
+            # Persist to router and request
+            set_active_branch(branch)
+            request.active_branch = branch
+        return branch
     def list(self, request):
         # Provide a basic listing for the router base endpoint
         return self.status(request)
 
     @action(detail=False, methods=["get"], url_path="status")
     def status(self, request):
+        self._resolve_active_branch_post_auth(request)
         from django.db import connections
         statuses = {}
         for name in ["server1", "server2", "server3", "default"]:
@@ -237,6 +273,7 @@ class HealthRoutingViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="me")
     def me(self, request):
+        self._resolve_active_branch_post_auth(request)
         user = request.user
         groups = []
         if getattr(user, 'is_authenticated', False):
@@ -254,6 +291,7 @@ class HealthRoutingViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["post"], url_path="set-branch")
     def set_branch(self, request):
+        self._resolve_active_branch_post_auth(request)
         # Only CongTy can change active branch arbitrarily
         user = request.user
         if not (user and getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))):
