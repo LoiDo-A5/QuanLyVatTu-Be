@@ -46,6 +46,15 @@ class NhanVienViewSet(viewsets.ModelViewSet):
     serializer_class = NhanVienSerializer
     permission_classes = [RolePermission]
 
+    # Local SP helper for this ViewSet
+    def _sp(self, sql: str, params=None):
+        params = params or []
+        with connections['server3'].cursor() as cur:
+            cur.execute(sql, params)
+            cols = [c[0] for c in cur.description] if cur.description else []
+            rows = cur.fetchall() if cur.description else []
+            return [dict(zip(cols, r)) for r in rows]
+
     def get_queryset(self):
         qs = super().get_queryset().using('server3')
         user = self.request.user if hasattr(self, 'request') else None
@@ -62,6 +71,47 @@ class NhanVienViewSet(viewsets.ModelViewSet):
         # Exclude soft-deleted employees by default
         qs = qs.filter(TRANGTHAIXOA=False)
         return qs
+
+    def list(self, request, *args, **kwargs):
+        """
+        Execute stored procedure to list employees. Falls back to ORM only for serialization edge cases.
+        SP expected on server3: sp_nhanvien_list(macn_or_null)
+        - CongTy/Admin: may pass ?macn=CN1|CN2; if omitted, return by active branch
+        - ChiNhanh/User: forced to active branch
+        """
+        user = request.user if hasattr(self, 'request') else None
+        is_congty = (
+            getattr(user, 'is_authenticated', False)
+            and getattr(user, 'groups', None)
+            and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))
+        )
+        branch = get_active_branch()
+        macn = request.query_params.get('macn') if is_congty else branch
+        if macn not in (None, '', 'CN1', 'CN2'):
+            macn = branch
+        try:
+            rows = self._sp('SELECT * FROM sp_nhanvien_list(%s)', [macn])
+        except Exception:
+            # Fallback to existing ORM filtering
+            queryset = self.filter_queryset(self.get_queryset())
+            serializer = self.get_serializer(queryset, many=True)
+            return Response(serializer.data)
+        # Ensure consistent fields for serializer
+        # If rows already have the needed keys, return directly
+        return Response(rows)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã nhân viên'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rows = self._sp('SELECT * FROM sp_nhanvien_detail(%s)', [pk])
+            if not rows:
+                return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+            return Response(rows[0])
+        except Exception:
+            # Fallback to ORM
+            return super().retrieve(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         # Enforce that created NhanVien belongs to active branch for non-CongTy users
@@ -254,6 +304,22 @@ class HealthRoutingViewSet(viewsets.ViewSet):
             set_active_branch(branch)
             request.active_branch = branch
         return branch
+
+    # -------- Stored Procedure helper --------
+    def _fetch_proc(self, alias: str, sql: str, params=None):
+        """
+        Execute a stored procedure (or SQL function) and return list of dicts.
+        Accepts either 'CALL proc(%s, ...)' where the proc itself RETURNS a refcursor
+        or SELECT from a function like 'SELECT * FROM proc(%s, ...)'. We assume
+        the latter style. On error, raise to allow caller to fallback to ORM.
+        """
+        params = params or []
+        with connections[alias].cursor() as cur:
+            cur.execute(sql, params)
+            # Expect a tabular result
+            cols = [c[0] for c in cur.description] if cur.description else []
+            rows = cur.fetchall() if cur.description else []
+            return [dict(zip(cols, r)) for r in rows]
     def list(self, request):
         # Provide a basic listing for the router base endpoint
         return self.status(request)
@@ -342,15 +408,19 @@ class ReportsViewSet(viewsets.ViewSet):
     def employees(self, request):
         from .models import NhanVien
         branch = self._resolve_branch_for_report(request)
-        # Query employees from reference DB (server3) filtered by selected branch
-        qs = (
-            NhanVien.objects.using('server3')
-            .filter(MACN__MACN=branch)
-            .order_by('TEN', 'HO')
-        )
-        data = list(
-            qs.values('MANV', 'HO', 'TEN', 'DIACHI', 'NGAYSINH', 'LUONG', 'MACN')
-        )
+        # Try stored procedure on server3
+        data = []
+        try:
+            # Expect a function 'sp_nv_by_branch(macn)' returning tabular rows
+            data = self._fetch_proc('server3', 'SELECT * FROM sp_nv_by_branch(%s)', [branch])
+        except Exception:
+            # Fallback ORM
+            qs = (
+                NhanVien.objects.using('server3')
+                .filter(MACN__MACN=branch)
+                .order_by('TEN', 'HO')
+            )
+            data = list(qs.values('MANV', 'HO', 'TEN', 'DIACHI', 'NGAYSINH', 'LUONG', 'MACN'))
         resp = Response({
             'branch': branch,
             'count': len(data),
@@ -369,8 +439,12 @@ class ReportsViewSet(viewsets.ViewSet):
         Always read from reference database server3; no branch filtering.
         """
         from .models import VatTu
-        qs = VatTu.objects.using('server3').all().order_by('TENVT')
-        data = list(qs.values('MAVT', 'TENVT', 'DVT', 'SoLuongTon'))
+        # Try stored procedure
+        try:
+            data = self._fetch_proc('server3', 'SELECT * FROM sp_vattu_all()', [])
+        except Exception:
+            qs = VatTu.objects.using('server3').all().order_by('TENVT')
+            data = list(qs.values('MAVT', 'TENVT', 'DVT', 'SoLuongTon'))
         return Response({
             'count': len(data),
             'results': data,
@@ -436,7 +510,16 @@ class ReportsViewSet(viewsets.ViewSet):
 
         def shard_query(alias: str):
             try:
+                # Prefer stored procedures if available
                 if io_type == 'in':
+                    try:
+                        # sp_monthly_in(io_branch, from, to) with io_branch nullable for CongTy
+                        branch_param = None if is_congty else branch
+                        rows = self._fetch_proc(alias, 'SELECT * FROM sp_monthly_in(%s, %s, %s)', [branch_param, start_date, end_date])
+                        shard_stats[alias] = len(rows)
+                        return rows
+                    except Exception:
+                        pass
                     # CTPN join PhieuNhap by MAPN; filter PN.NGAY in range and (branch via PN.MAKHO.MACN)
                     qs = (
                         CTPN.objects.using(alias)
@@ -454,6 +537,13 @@ class ReportsViewSet(viewsets.ViewSet):
                           )
                     )
                 else:
+                    try:
+                        branch_param = None if is_congty else branch
+                        rows = self._fetch_proc(alias, 'SELECT * FROM sp_monthly_out(%s, %s, %s)', [branch_param, start_date, end_date])
+                        shard_stats[alias] = len(rows)
+                        return rows
+                    except Exception:
+                        pass
                     qs = (
                         CTPX.objects.using(alias)
                         .filter(MAPX__NGAY__range=(start_date, end_date))
@@ -582,30 +672,43 @@ class ReportsViewSet(viewsets.ViewSet):
         for alias in ['server1', 'server2']:
             # Nhập amounts per day
             try:
-                qn = CTPN.objects.using(alias).filter(MAPN__NGAY__range=(start_date, end_date))
-                if not is_congty:
-                    qn = qn.filter(MAPN__MAKHO__in=(makho_list or []))
-                aggn = (
-                    qn.annotate(day=TruncDate('MAPN__NGAY'))
-                      .values('day')
-                      .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
-                )
-                for r in aggn:
-                    add_day(str(r['day']), r.get('amount') or 0, 0)
+                # Try stored procedure: sp_daily_import(from, to, branch_or_null)
+                try:
+                    branch_param = None if is_congty else branch
+                    rows = self._fetch_proc(alias, 'SELECT * FROM sp_daily_import(%s, %s, %s)', [start_date, end_date, branch_param])
+                    for r in rows:
+                        add_day(str(r.get('day') or r.get('date')), r.get('amount') or 0, 0)
+                except Exception:
+                    qn = CTPN.objects.using(alias).filter(MAPN__NGAY__range=(start_date, end_date))
+                    if not is_congty:
+                        qn = qn.filter(MAPN__MAKHO__in=(makho_list or []))
+                    aggn = (
+                        qn.annotate(day=TruncDate('MAPN__NGAY'))
+                          .values('day')
+                          .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
+                    )
+                    for r in aggn:
+                        add_day(str(r['day']), r.get('amount') or 0, 0)
             except Exception:
                 pass
             # Xuất amounts per day
             try:
-                qx = CTPX.objects.using(alias).filter(MAPX__NGAY__range=(start_date, end_date))
-                if not is_congty:
-                    qx = qx.filter(MAPX__MAKHO__in=(makho_list or []))
-                aggx = (
-                    qx.annotate(day=TruncDate('MAPX__NGAY'))
-                      .values('day')
-                      .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
-                )
-                for r in aggx:
-                    add_day(str(r['day']), 0, r.get('amount') or 0)
+                try:
+                    branch_param = None if is_congty else branch
+                    rows = self._fetch_proc(alias, 'SELECT * FROM sp_daily_export(%s, %s, %s)', [start_date, end_date, branch_param])
+                    for r in rows:
+                        add_day(str(r.get('day') or r.get('date')), 0, r.get('amount') or 0)
+                except Exception:
+                    qx = CTPX.objects.using(alias).filter(MAPX__NGAY__range=(start_date, end_date))
+                    if not is_congty:
+                        qx = qx.filter(MAPX__MAKHO__in=(makho_list or []))
+                    aggx = (
+                        qx.annotate(day=TruncDate('MAPX__NGAY'))
+                          .values('day')
+                          .annotate(amount=Sum(ExpressionWrapper(F('SOLUONG') * F('DONGIA'), output_field=FloatField())))
+                    )
+                    for r in aggx:
+                        add_day(str(r['day']), 0, r.get('amount') or 0)
             except Exception:
                 pass
 
@@ -649,6 +752,12 @@ class ReportsViewSet(viewsets.ViewSet):
 
         def shard_rows(alias: str):
             try:
+                # Try stored procedure first: sp_orders_no_receipts(branch_or_null)
+                try:
+                    branch_param = None if is_congty else branch
+                    return self._fetch_proc(alias, 'SELECT * FROM sp_orders_no_receipts(%s)', [branch_param])
+                except Exception:
+                    pass
                 dh_qs = DatHang.objects.using(alias).all()
                 if not is_congty:
                     # filter by branch using related warehouse's branch
@@ -822,8 +931,15 @@ class ReportsViewSet(viewsets.ViewSet):
             return rows
 
         items = []
+        # Try stored procedure per shard: sp_employee_activity(manv, from, to, branch_or_null)
+        branch_param = None if is_congty else branch
         for alias in ['server1', 'server2']:
-            items.extend(shard_items(alias))
+            try:
+                rows = self._fetch_proc(alias, 'SELECT * FROM sp_employee_activity(%s, %s, %s, %s)', [manv, start_date, end_date, branch_param])
+                # Expect rows: date, so_phieu, loai, khachhang, MAVT, soluong, dongia, trigia
+                items.extend(rows)
+            except Exception:
+                items.extend(shard_items(alias))
 
         # Attach TENVT from server3
         mavts = list({it['MAVT'] for it in items})
