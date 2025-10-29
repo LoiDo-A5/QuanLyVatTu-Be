@@ -1,4 +1,5 @@
 from django.db import models
+from django.conf import settings
 from django.core.validators import MinValueValidator
 
 
@@ -76,7 +77,7 @@ class DatHang(models.Model):
         db_table = 'DatHang'
 
 
-class CTDDH(models.Model):
+class CTDDH(models.Model): #Chi Tiết Đơn Đặt Hàng
     MasoDDH = models.ForeignKey(DatHang, on_delete=models.CASCADE, db_column='MasoDDH')
     # Cross-database reference to VatTu
     MAVT = models.ForeignKey(VatTu, on_delete=models.PROTECT, db_column='MAVT', db_constraint=False)
@@ -102,7 +103,7 @@ class PhieuNhap(models.Model):
         db_table = 'PhieuNhap'
 
 
-class CTPN(models.Model):
+class CTPN(models.Model): #Chi Tiết Phiếu Nhập
     MAPN = models.ForeignKey(PhieuNhap, on_delete=models.CASCADE, db_column='MAPN')
     # Cross-database reference
     MAVT = models.ForeignKey(VatTu, on_delete=models.PROTECT, db_column='MAVT', db_constraint=False)
@@ -128,7 +129,7 @@ class PhieuXuat(models.Model):
         db_table = 'PhieuXuat'
 
 
-class CTPX(models.Model):
+class CTPX(models.Model): #Chi Tiết Phiếu Xuất
     MAPX = models.ForeignKey(PhieuXuat, on_delete=models.CASCADE, db_column='MAPX')
     # Cross-database reference
     MAVT = models.ForeignKey(VatTu, on_delete=models.PROTECT, db_column='MAVT', db_constraint=False)
@@ -140,3 +141,18 @@ class CTPX(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['MAPX', 'MAVT'], name='pk_ctpx_mapx_mavt'),
         ]
+
+
+class UserProfile(models.Model):
+    """
+    Map Django auth User to a working branch (ChiNhanh).
+    Used to lock branch for users in groups ChiNhanh/User.
+    """
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='profile')
+    MACN = models.ForeignKey(ChiNhanh, on_delete=models.PROTECT, db_column='MACN')
+
+    class Meta:
+        db_table = 'UserProfile'
+
+    def __str__(self):
+        return f"{self.user.username} -> {self.MACN.MACN}"

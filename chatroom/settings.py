@@ -188,7 +188,10 @@ DATABASE_ROUTERS = [
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://0.0.0.0:3000",
 ]
+CORS_ALLOW_CREDENTIALS = True
 
 AUTHENTICATION_BACKENDS = [
     'django.contrib.auth.backends.ModelBackend',
@@ -207,6 +210,7 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework.authentication.SessionAuthentication',
         'rest_framework.authentication.TokenAuthentication',
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ],
@@ -244,7 +248,8 @@ LOGGING = {
     },
 }
 
-CORS_ALLOW_ALL_ORIGINS = True
+# Do not use wildcard when credentials are included
+# CORS_ALLOW_ALL_ORIGINS = True
 
 # Ensure preflight allows the custom X-Branch header used for DB routing
 CORS_ALLOW_HEADERS = list(default_headers) + [
@@ -254,6 +259,13 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
 
 # Explicitly allow common HTTP methods for CORS preflight clarity
 CORS_ALLOW_METHODS = list(default_methods)
+
+# CSRF trusted origins for POST from frontend
+CSRF_TRUSTED_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://0.0.0.0:3000",
+]
 
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(seconds=36000),

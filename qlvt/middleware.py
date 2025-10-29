@@ -1,6 +1,7 @@
 from django.utils.deprecation import MiddlewareMixin
 from django.contrib.auth.models import Group
 from .routers import set_active_branch
+from .models import UserProfile
 
 
 class ActiveBranchMiddleware(MiddlewareMixin):
@@ -18,21 +19,26 @@ class ActiveBranchMiddleware(MiddlewareMixin):
     """
 
     def process_request(self, request):
-        branch = request.META.get('HTTP_X_BRANCH')  # Headers like X-Branch become HTTP_X_BRANCH
-        if not branch:
-            branch = request.session.get('active_branch')
+        # Default branch source from header/session
+        branch = request.META.get('HTTP_X_BRANCH') or request.session.get('active_branch')
         if branch not in {'CN1', 'CN2'}:
-            # TODO: infer from authenticated user when mapping User->NhanVien is available
             branch = 'CN1'
 
-        # Optional: enforce by group
+        # Enforce by group: CongTy can switch; ChiNhanh/User locked to profile branch
         user = getattr(request, 'user', None)
-        if user and user.is_authenticated:
-            # Example policy: CongTy can switch, others currently accept provided/default branch
-            if Group.objects.filter(user=user, name='CongTy').exists():
-                pass  # allow header/session choice
-            # elif Group.objects.filter(user=user, name__in=['ChiNhanh', 'User']).exists():
-            #     branch = get_user_branch(user)  # implement later when mapping exists
+        if getattr(user, 'is_authenticated', False):
+            # CongTy or Admin (or superuser) can switch
+            if getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False)):
+                # allow header/session choice
+                pass
+            elif getattr(user, 'groups', None) and user.groups.filter(name__in=['ChiNhanh', 'User']).exists():
+                try:
+                    profile = UserProfile.objects.select_related('MACN').get(user=user)
+                    if profile.MACN and profile.MACN.MACN in {'CN1', 'CN2'}:
+                        branch = profile.MACN.MACN
+                except UserProfile.DoesNotExist:
+                    # No profile set; keep current branch (defaults to CN1)
+                    pass
 
         set_active_branch(branch)
         # Attach to request for downstream views

@@ -30,6 +30,7 @@ from .serializers import (
     CTPXSerializer,
 )
 from .routers import get_active_branch
+from .permissions import RolePermission
 
 
 class ChiNhanhViewSet(viewsets.ModelViewSet):
@@ -40,12 +41,17 @@ class ChiNhanhViewSet(viewsets.ModelViewSet):
 class NhanVienViewSet(viewsets.ModelViewSet):
     queryset = NhanVien.objects.all()
     serializer_class = NhanVienSerializer
+    permission_classes = [RolePermission]
 
     def get_queryset(self):
         qs = super().get_queryset().using('server3')
         user = self.request.user if hasattr(self, 'request') else None
         # If user in CongTy group, allow optional filter by ?macn=; else filter by active branch
-        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        is_congty = (
+            getattr(user, 'is_authenticated', False)
+            and getattr(user, 'groups', None)
+            and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))
+        )
         branch = get_active_branch()
         macn = self.request.query_params.get('macn') if is_congty else branch
         if macn:
@@ -57,7 +63,7 @@ class NhanVienViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         # Enforce that created NhanVien belongs to active branch for non-CongTy users
         user = self.request.user
-        is_congty = user.is_authenticated and Group.objects.filter(user=user, name='CongTy').exists()
+        is_congty = getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and user.groups.filter(name='CongTy').exists()
         if not is_congty:
             branch = get_active_branch()
             if branch:
@@ -84,6 +90,7 @@ class NhanVienViewSet(viewsets.ModelViewSet):
 class KhoViewSet(viewsets.ModelViewSet):
     queryset = Kho.objects.all()
     serializer_class = KhoSerializer
+    permission_classes = [RolePermission]
 
     def get_queryset(self):
         qs = super().get_queryset().using('server3')
@@ -110,6 +117,7 @@ class KhoViewSet(viewsets.ModelViewSet):
 class VatTuViewSet(viewsets.ModelViewSet):
     queryset = VatTu.objects.all()
     serializer_class = VatTuSerializer
+    permission_classes = [RolePermission]
 
     def get_queryset(self):
         # Ensure reads for VatTu always query server3
@@ -175,6 +183,7 @@ class VatTuViewSet(viewsets.ModelViewSet):
 class DatHangViewSet(viewsets.ModelViewSet):
     queryset = DatHang.objects.all()
     serializer_class = DatHangSerializer
+    permission_classes = [RolePermission]
 
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
@@ -186,6 +195,7 @@ class DatHangViewSet(viewsets.ModelViewSet):
 class PhieuNhapViewSet(viewsets.ModelViewSet):
     queryset = PhieuNhap.objects.all()
     serializer_class = PhieuNhapSerializer
+    permission_classes = [RolePermission]
 
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
@@ -197,6 +207,7 @@ class PhieuNhapViewSet(viewsets.ModelViewSet):
 class PhieuXuatViewSet(viewsets.ModelViewSet):
     queryset = PhieuXuat.objects.all()
     serializer_class = PhieuXuatSerializer
+    permission_classes = [RolePermission]
 
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
@@ -206,6 +217,10 @@ class PhieuXuatViewSet(viewsets.ModelViewSet):
 
 
 class HealthRoutingViewSet(viewsets.ViewSet):
+    def list(self, request):
+        # Provide a basic listing for the router base endpoint
+        return self.status(request)
+
     @action(detail=False, methods=["get"], url_path="status")
     def status(self, request):
         from django.db import connections
@@ -220,8 +235,29 @@ class HealthRoutingViewSet(viewsets.ViewSet):
         branch = getattr(request, "active_branch", None)
         return Response({"active_branch": branch, "databases": statuses})
 
+    @action(detail=False, methods=["get"], url_path="me")
+    def me(self, request):
+        user = request.user
+        groups = []
+        if getattr(user, 'is_authenticated', False):
+            groups = list(user.groups.values_list('name', flat=True))
+        branch = getattr(request, 'active_branch', None)
+        return Response({
+            "username": getattr(user, 'username', None),
+            "groups": groups,
+            "active_branch": branch,
+            "is_admin": ('Admin' in groups) or getattr(user, 'is_superuser', False),
+            "is_congty": 'CongTy' in groups,
+            "is_chinhanh": 'ChiNhanh' in groups,
+            "is_user": 'User' in groups,
+        })
+
     @action(detail=False, methods=["post"], url_path="set-branch")
     def set_branch(self, request):
+        # Only CongTy can change active branch arbitrarily
+        user = request.user
+        if not (user and getattr(user, 'is_authenticated', False) and getattr(user, 'groups', None) and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))):
+            return Response({"detail": "Chỉ nhóm CongTy được phép đổi chi nhánh hoạt động."}, status=status.HTTP_403_FORBIDDEN)
         # Persist chosen branch in session; middleware will pick it up if header absent
         macn = request.data.get('branch')
         if macn not in ('CN1', 'CN2'):
