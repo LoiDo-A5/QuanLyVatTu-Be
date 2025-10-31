@@ -34,6 +34,7 @@ from .serializers import (
 from .routers import get_active_branch, set_active_branch
 from .models import UserProfile
 from .permissions import RolePermission
+from .dbutils import fetch_proc
 
 
 class ChiNhanhViewSet(viewsets.ModelViewSet):
@@ -46,14 +47,9 @@ class NhanVienViewSet(viewsets.ModelViewSet):
     serializer_class = NhanVienSerializer
     permission_classes = [RolePermission]
 
-    # Local SP helper for this ViewSet
+    # Local SP helper (delegates to common fetch_proc)
     def _sp(self, sql: str, params=None):
-        params = params or []
-        with connections['server3'].cursor() as cur:
-            cur.execute(sql, params)
-            cols = [c[0] for c in cur.description] if cur.description else []
-            rows = cur.fetchall() if cur.description else []
-            return [dict(zip(cols, r)) for r in rows]
+        return fetch_proc('server3', sql, params or [])
 
     def get_queryset(self):
         qs = super().get_queryset().using('server3')
@@ -113,6 +109,51 @@ class NhanVienViewSet(viewsets.ModelViewSet):
             # Fallback to ORM
             return super().retrieve(request, *args, **kwargs)
 
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_dathang_create(%s,%s,%s,%s)', [
+                data.get('MasoDDH'), data.get('NhaCC'), getattr(data.get('MANV'), 'MANV', data.get('MANV')), getattr(data.get('MAKHO'), 'MAKHO', data.get('MAKHO'))
+            ])
+            # return detail via SP
+            rows = fetch_proc(alias, 'SELECT * FROM sp_dathang_detail(%s)', [data.get('MasoDDH')])
+            headers = self.get_success_headers({})
+            return Response(rows[0] if rows else serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+        except Exception:
+            return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_dathang_update(%s,%s,%s,%s)', [
+                pk, data.get('NhaCC'), data.get('MANV'), data.get('MAKHO')
+            ])
+            rows = fetch_proc(alias, 'SELECT * FROM sp_dathang_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+        except Exception:
+            return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        ser = self.get_serializer(instance)
+        return Response(ser.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_dathang_delete(%s)', [pk])
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except Exception:
+            return super().destroy(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         # Enforce that created NhanVien belongs to active branch for non-CongTy users
         user = self.request.user
@@ -124,6 +165,23 @@ class NhanVienViewSet(viewsets.ModelViewSet):
                 macn = serializer.validated_data.get('MACN')
                 if macn and macn.MACN != branch:
                     raise ValueError('Không được tạo nhân viên khác chi nhánh đang hoạt động')
+        # SP-first create on server3, fallback ORM
+        data = serializer.validated_data
+        try:
+            new_id_rows = fetch_proc('server3', 'SELECT sp_nhanvien_create(%s,%s,%s,%s,%s,%s,%s) AS manv', [
+                data.get('CMND'), data.get('HO'), data.get('TEN'), data.get('DIACHI'), data.get('NGAYSINH'), data.get('LUONG'), getattr(data.get('MACN'), 'MACN', None)
+            ])
+            new_id = None
+            if new_id_rows:
+                new_id = new_id_rows[0].get('manv') or list(new_id_rows[0].values())[0]
+            if new_id:
+                # load instance from server3 and attach to serializer
+                instance = NhanVien.objects.using('server3').get(pk=new_id)
+                serializer.instance = instance
+                return
+        except Exception:
+            pass
+        # Fallback ORM create
         serializer.save()
 
     def destroy(self, request, *args, **kwargs):
@@ -134,10 +192,74 @@ class NhanVienViewSet(viewsets.ModelViewSet):
         on server1/server2 and the relation traversal may target the wrong DB.
         """
         instance = self.get_object()  # fetched from server3 via queryset
+        # SP-first soft delete
+        try:
+            fetch_proc('server3', 'SELECT sp_nhanvien_soft_delete(%s)', [getattr(instance, 'pk', None) or getattr(instance, 'MANV', None)])
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except Exception:
+            pass
+        # Fallback: set TRANGTHAIXOA=True and save on server3
         instance.TRANGTHAIXOA = True
-        # Ensure save happens on server3 explicitly
         instance.save(using='server3', update_fields=['TRANGTHAIXOA'])
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def _enforce_branch_on_update(self, request):
+        """
+        Non-CongTy/Admin users cannot change MACN to a different branch than active.
+        """
+        user = request.user if hasattr(request, 'user') else None
+        is_congty = (
+            getattr(user, 'is_authenticated', False)
+            and getattr(user, 'groups', None)
+            and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))
+        )
+        if is_congty:
+            return None
+        incoming_macn = request.data.get('MACN') or request.data.get('macn')
+        if incoming_macn:
+            active = get_active_branch() or 'CN1'
+            if str(incoming_macn).strip().upper() != active:
+                return Response({'detail': 'Không được đổi MACN khác chi nhánh đang hoạt động'}, status=status.HTTP_400_BAD_REQUEST)
+        return None
+
+    def update(self, request, *args, **kwargs):
+        # Branch enforcement for non-CongTy/Admin
+        err = self._enforce_branch_on_update(request)
+        if err:
+            return err
+        # SP-first update on server3; allow nullable params to mean keep existing
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        params = [
+            pk,
+            data.get('HO'),
+            data.get('TEN'),
+            data.get('DIACHI'),
+            data.get('NGAYSINH'),
+            data.get('LUONG'),
+            data.get('MACN') or data.get('macn'),
+            data.get('TRANGTHAIXOA'),
+        ]
+        try:
+            fetch_proc('server3', 'SELECT sp_nhanvien_update(%s,%s,%s,%s,%s,%s,%s,%s)', params)
+            # Return refreshed record
+            try:
+                rows = self._sp('SELECT * FROM sp_nhanvien_detail(%s)', [pk])
+                if rows:
+                    return Response(rows[0])
+            except Exception:
+                pass
+        except Exception:
+            # Fallback to default ORM update
+            return super().update(request, *args, **kwargs)
+        # Fallback serialization if SP detail not available
+        instance = self.get_object()
+        serializer = self.get_serializer(instance)
+        return Response(serializer.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        # Reuse update with same SP (NULL means keep current)
+        return self.update(request, *args, **kwargs)
 
 
 class KhoViewSet(viewsets.ModelViewSet):
@@ -164,7 +286,71 @@ class KhoViewSet(viewsets.ModelViewSet):
                 macn = serializer.validated_data.get('MACN')
                 if macn and macn.MACN != branch:
                     raise ValueError('Không được tạo kho khác chi nhánh đang hoạt động')
-        serializer.save()
+        # SP-first create
+        data = serializer.validated_data
+        try:
+            fetch_proc('server3', 'SELECT sp_kho_create(%s,%s,%s,%s)', [
+                data.get('MAKHO'), data.get('TENKHO'), data.get('DIACHI'), getattr(data.get('MACN'), 'MACN', None)
+            ])
+            return
+        except Exception:
+            # Fallback ORM
+            serializer.save()
+
+    def list(self, request, *args, **kwargs):
+        # SP-first list with optional macn
+        user = request.user if hasattr(self, 'request') else None
+        is_congty = (
+            getattr(user, 'is_authenticated', False)
+            and getattr(user, 'groups', None)
+            and (user.groups.filter(name__in=['CongTy', 'Admin']).exists() or getattr(user, 'is_superuser', False))
+        )
+        branch = get_active_branch()
+        macn = request.query_params.get('macn') if is_congty else branch
+        if macn not in (None, '', 'CN1', 'CN2'):
+            macn = branch
+        try:
+            rows = fetch_proc('server3', 'SELECT * FROM sp_kho_list(%s)', [macn])
+            return Response(rows)
+        except Exception:
+            queryset = self.filter_queryset(self.get_queryset())
+            serializer = self.get_serializer(queryset, many=True)
+            return Response(serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã kho'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rows = fetch_proc('server3', 'SELECT * FROM sp_kho_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+            return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            return super().retrieve(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        try:
+            fetch_proc('server3', 'SELECT sp_kho_update(%s,%s,%s,%s)', [
+                pk, data.get('TENKHO'), data.get('DIACHI'), data.get('MACN') or data.get('macn')
+            ])
+            # return fresh detail via SP
+            try:
+                rows = fetch_proc('server3', 'SELECT * FROM sp_kho_detail(%s)', [pk])
+                if rows:
+                    return Response(rows[0])
+            except Exception:
+                pass
+        except Exception:
+            return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance)
+        return Response(serializer.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
 
 
 class VatTuViewSet(viewsets.ModelViewSet):
@@ -175,6 +361,64 @@ class VatTuViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         # Ensure reads for VatTu always query server3
         return super().get_queryset().using('server3')
+
+    def list(self, request, *args, **kwargs):
+        try:
+            rows = fetch_proc('server3', 'SELECT * FROM sp_vattu_list()', [])
+            return Response(rows)
+        except Exception:
+            queryset = self.filter_queryset(self.get_queryset())
+            serializer = self.get_serializer(queryset, many=True)
+            return Response(serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã vật tư'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rows = fetch_proc('server3', 'SELECT * FROM sp_vattu_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+            return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            return super().retrieve(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            fetch_proc('server3', 'SELECT sp_vattu_create(%s,%s,%s,%s)', [
+                data.get('MAVT'), data.get('TENVT'), data.get('DVT'), data.get('SoLuongTon')
+            ])
+            headers = self.get_success_headers({})
+            # Return detail via SP
+            rows = fetch_proc('server3', 'SELECT * FROM sp_vattu_detail(%s)', [data.get('MAVT')])
+            return Response(rows[0] if rows else serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+        except Exception:
+            return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        try:
+            fetch_proc('server3', 'SELECT sp_vattu_update(%s,%s,%s,%s)', [
+                pk, data.get('TENVT'), data.get('DVT'), data.get('SoLuongTon')
+            ])
+            try:
+                rows = fetch_proc('server3', 'SELECT * FROM sp_vattu_detail(%s)', [pk])
+                if rows:
+                    return Response(rows[0])
+            except Exception:
+                pass
+        except Exception:
+            return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance)
+        return Response(serializer.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
         """
@@ -189,26 +433,39 @@ class VatTuViewSet(viewsets.ModelViewSet):
         if pk is None:
             return Response({"detail": "Thiếu mã vật tư"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Check references across shards (tolerate shards not yet migrated)
-        def safe_count(alias, model):
+        # Prefer SP counts per shard; fallback ORM if SP not available
+        total_refs = 0
+        for alias in ['server1', 'server2']:
             try:
-                return model.objects.using(alias).filter(MAVT=pk).count()
-            except (ProgrammingError, OperationalError):
-                return 0
-        ref_counts = (
-            safe_count('server1', CTDDH) + safe_count('server1', CTPN) + safe_count('server1', CTPX) +
-            safe_count('server2', CTDDH) + safe_count('server2', CTPN) + safe_count('server2', CTPX)
-        )
+                rows = fetch_proc(alias, 'SELECT * FROM sp_vattu_ref_counts(%s)', [pk])
+                # Expect either one row with total_count or rows with key 'count'
+                if rows:
+                    row = rows[0]
+                    total_refs += int(row.get('total_count') or row.get('count') or 0)
+                else:
+                    # If SP returns empty, treat as zero
+                    total_refs += 0
+            except Exception:
+                # Fallback ORM per alias
+                def safe_count(model):
+                    try:
+                        return model.objects.using(alias).filter(MAVT=pk).count()
+                    except (ProgrammingError, OperationalError):
+                        return 0
+                total_refs += safe_count(CTDDH) + safe_count(CTPN) + safe_count(CTPX)
 
-        if ref_counts > 0:
+        if total_refs > 0:
             return Response({
                 "detail": "Không thể xóa vật tư vì đang được tham chiếu trong chứng từ."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Raw delete on server3 to bypass collector
-        table = VatTu._meta.db_table  # "VatTu"
-        with connections['server3'].cursor() as cur:
-            cur.execute(f'DELETE FROM "{table}" WHERE "MAVT" = %s', [pk])
+        # Prefer SP delete; fallback raw delete if SP missing
+        try:
+            fetch_proc('server3', 'SELECT sp_vattu_delete(%s)', [pk])
+        except Exception:
+            table = VatTu._meta.db_table  # "VatTu"
+            with connections['server3'].cursor() as cur:
+                cur.execute(f'DELETE FROM "{table}" WHERE "MAVT" = %s', [pk])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     def perform_destroy(self, instance):
@@ -238,9 +495,38 @@ class DatHangViewSet(viewsets.ModelViewSet):
     serializer_class = DatHangSerializer
     permission_classes = [RolePermission]
 
+    def list(self, request, *args, **kwargs):
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_dathang_list()', [])
+            return Response(rows)
+        except Exception:
+            return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã đơn đặt hàng'}, status=status.HTTP_400_BAD_REQUEST)
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_dathang_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+            return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            return super().retrieve(request, *args, **kwargs)
+
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
         dathang = self.get_object()
+        # Prefer SP on transactional shard determined by active branch
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_ctddh_by_ddh(%s)', [getattr(dathang, 'pk', pk)])
+            if rows:
+                return Response(rows)
+        except Exception:
+            pass
         qs = CTDDH.objects.filter(MasoDDH=dathang)
         return Response(CTDDHSerializer(qs, many=True).data)
 
@@ -250,11 +536,68 @@ class PhieuNhapViewSet(viewsets.ModelViewSet):
     serializer_class = PhieuNhapSerializer
     permission_classes = [RolePermission]
 
+    def list(self, request, *args, **kwargs):
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieunhap_list()', [])
+            return Response(rows)
+        except Exception:
+            return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã phiếu nhập'}, status=status.HTTP_400_BAD_REQUEST)
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieunhap_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+            return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            return super().retrieve(request, *args, **kwargs)
+
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
         pn = self.get_object()
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_ctpn_by_pn(%s)', [getattr(pn, 'pk', pk)])
+            if rows:
+                return Response(rows)
+        except Exception:
+            pass
         qs = CTPN.objects.filter(MAPN=pn)
         return Response(CTPNSerializer(qs, many=True).data)
+
+    def update(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_phieunhap_update(%s,%s,%s,%s)', [
+                pk, data.get('MasoDDH'), data.get('MANV'), data.get('MAKHO')
+            ])
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieunhap_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+        except Exception:
+            return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        ser = self.get_serializer(instance)
+        return Response(ser.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_phieunhap_delete(%s)', [pk])
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except Exception:
+            return super().destroy(request, *args, **kwargs)
 
 
 class PhieuXuatViewSet(viewsets.ModelViewSet):
@@ -262,11 +605,68 @@ class PhieuXuatViewSet(viewsets.ModelViewSet):
     serializer_class = PhieuXuatSerializer
     permission_classes = [RolePermission]
 
+    def list(self, request, *args, **kwargs):
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieuxuat_list()', [])
+            return Response(rows)
+        except Exception:
+            return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        if not pk:
+            return Response({'detail': 'Thiếu mã phiếu xuất'}, status=status.HTTP_400_BAD_REQUEST)
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieuxuat_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+            return Response({'detail': 'Không tìm thấy'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            return super().retrieve(request, *args, **kwargs)
+
     @action(detail=True, methods=["get"], url_path="details")
     def details(self, request, pk=None):
         px = self.get_object()
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            rows = fetch_proc(alias, 'SELECT * FROM sp_ctpx_by_px(%s)', [getattr(px, 'pk', pk)])
+            if rows:
+                return Response(rows)
+        except Exception:
+            pass
         qs = CTPX.objects.filter(MAPX=px)
         return Response(CTPXSerializer(qs, many=True).data)
+
+    def update(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        data = request.data or {}
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_phieuxuat_update(%s,%s,%s,%s)', [
+                pk, data.get('HOTENKH'), data.get('MANV'), data.get('MAKHO')
+            ])
+            rows = fetch_proc(alias, 'SELECT * FROM sp_phieuxuat_detail(%s)', [pk])
+            if rows:
+                return Response(rows[0])
+        except Exception:
+            return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        ser = self.get_serializer(instance)
+        return Response(ser.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        pk = kwargs.get(self.lookup_field, None) or kwargs.get('pk')
+        alias = 'server2' if (get_active_branch() == 'CN2') else 'server1'
+        try:
+            fetch_proc(alias, 'SELECT sp_phieuxuat_delete(%s)', [pk])
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except Exception:
+            return super().destroy(request, *args, **kwargs)
 
 
 class HealthRoutingViewSet(viewsets.ViewSet):
